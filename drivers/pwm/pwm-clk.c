@@ -39,6 +39,7 @@ static int pwm_clk_apply(struct pwm_chip *chip, struct pwm_device *pwm,
 			 const struct pwm_state *state)
 {
 	struct pwm_clk_chip *pcchip = to_pwm_clk_chip(chip);
+	bool enabled_now = false;
 	int ret;
 	u32 rate;
 	u64 period = state->period;
@@ -55,6 +56,7 @@ static int pwm_clk_apply(struct pwm_chip *chip, struct pwm_device *pwm,
 		if (ret)
 			return ret;
 		pcchip->clk_enabled = true;
+		enabled_now = true;
 	}
 
 	/*
@@ -66,13 +68,23 @@ static int pwm_clk_apply(struct pwm_chip *chip, struct pwm_device *pwm,
 
 	rate = DIV64_U64_ROUND_UP(NSEC_PER_SEC, period);
 	ret = clk_set_rate(pcchip->clk, rate);
-	if (ret)
-		return ret;
+	if (!ret) {
+		if (state->polarity == PWM_POLARITY_INVERSED)
+			duty_cycle = period - duty_cycle;
 
-	if (state->polarity == PWM_POLARITY_INVERSED)
-		duty_cycle = period - duty_cycle;
+		ret = clk_set_duty_cycle(pcchip->clk, duty_cycle, period);
+	}
 
-	return clk_set_duty_cycle(pcchip->clk, duty_cycle, period);
+	/*
+	 * The PWM core keeps the old state when apply fails, so a clock
+	 * enabled here would never be disabled again.
+	 */
+	if (ret && enabled_now) {
+		clk_disable(pcchip->clk);
+		pcchip->clk_enabled = false;
+	}
+
+	return ret;
 }
 
 static const struct pwm_ops pwm_clk_ops = {
