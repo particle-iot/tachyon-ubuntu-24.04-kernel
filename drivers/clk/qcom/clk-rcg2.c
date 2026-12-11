@@ -529,6 +529,27 @@ static int clk_rcg2_set_rate(struct clk_hw *hw, unsigned long rate,
 	return __clk_rcg2_set_rate(hw, rate, CEIL);
 }
 
+/*
+ * Rewriting the M/N:D registers resets the duty cycle to 50% until the
+ * next set_duty_cycle(), and a rate is often set again unchanged (pwm-clk
+ * sets it on every update), so leave a matching configuration alone.
+ */
+static bool clk_rcg2_gp_configured(struct clk_rcg2 *rcg,
+				   const struct freq_tbl *f)
+{
+	u32 mask = BIT(rcg->mnd_width) - 1;
+	u32 cfg, m, notn_m;
+
+	regmap_read(rcg->clkr.regmap, RCG_CFG_OFFSET(rcg), &cfg);
+	regmap_read(rcg->clkr.regmap, RCG_M_OFFSET(rcg), &m);
+	regmap_read(rcg->clkr.regmap, RCG_N_OFFSET(rcg), &notn_m);
+
+	return (cfg & CFG_MODE_MASK) &&
+	       (cfg & (BIT(rcg->hid_width) - 1)) == f->pre_div &&
+	       (m & mask) == f->m &&
+	       (notn_m & mask) == (~(f->n - f->m) & mask);
+}
+
 static int clk_rcg2_set_gp_rate(struct clk_hw *hw, unsigned long rate,
 			    unsigned long parent_rate)
 {
@@ -540,6 +561,9 @@ static int clk_rcg2_set_gp_rate(struct clk_hw *hw, unsigned long rate,
 
 	clk_rcg2_calc_mnd(parent_rate, rate, f, mnd_max, hid_max / 2);
 	convert_to_reg_val(f);
+	if (clk_rcg2_gp_configured(rcg, f))
+		return 0;
+
 	ret = clk_rcg2_configure_gp(rcg, f);
 
 	return ret;
