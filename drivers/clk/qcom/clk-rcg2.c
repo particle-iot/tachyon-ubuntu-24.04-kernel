@@ -136,6 +136,33 @@ static int update_config(struct clk_rcg2 *rcg)
 	return -EBUSY;
 }
 
+/*
+ * A GP clock can run at a few tens of Hz, and its RCG takes a new
+ * configuration, clearing CMD_UPDATE, up to about seven output periods
+ * later: 180 ms at 39 Hz. Sleep while waiting for it.
+ */
+#define GP_UPDATE_TIMEOUT_US	500000
+
+static int update_config_gp(struct clk_rcg2 *rcg)
+{
+	u32 cmd;
+	int ret;
+
+	ret = regmap_update_bits(rcg->clkr.regmap, rcg->cmd_rcgr + CMD_REG,
+				 CMD_UPDATE, CMD_UPDATE);
+	if (ret)
+		return ret;
+
+	ret = regmap_read_poll_timeout(rcg->clkr.regmap,
+				       rcg->cmd_rcgr + CMD_REG, cmd,
+				       !(cmd & CMD_UPDATE), 100,
+				       GP_UPDATE_TIMEOUT_US);
+	WARN(ret, "%s: rcg didn't update its configuration.",
+	     clk_hw_get_name(&rcg->clkr.hw));
+
+	return ret;
+}
+
 static int clk_rcg2_set_parent(struct clk_hw *hw, u8 index)
 {
 	struct clk_rcg2 *rcg = to_clk_rcg2(hw);
@@ -470,7 +497,7 @@ static int clk_rcg2_configure_gp(struct clk_rcg2 *rcg, const struct freq_tbl *f)
 	if (ret)
 		return ret;
 
-	return update_config(rcg);
+	return update_config_gp(rcg);
 }
 
 static int __clk_rcg2_set_rate(struct clk_hw *hw, unsigned long rate,
@@ -572,11 +599,10 @@ static int clk_rcg2_get_duty_cycle(struct clk_hw *hw, struct clk_duty *duty)
 	return 0;
 }
 
-static int clk_rcg2_set_duty_cycle(struct clk_hw *hw, struct clk_duty *duty)
+static int __clk_rcg2_set_duty_cycle(struct clk_hw *hw, struct clk_duty *duty)
 {
 	struct clk_rcg2 *rcg = to_clk_rcg2(hw);
 	u32 notn_m, n, m, d, not2d, mask, cfg;
-	int ret;
 
 	/* Duty-cycle cannot be modified for non-MND RCGs */
 	if (!rcg->mnd_width)
@@ -610,12 +636,22 @@ static int clk_rcg2_set_duty_cycle(struct clk_hw *hw, struct clk_duty *duty)
 
 	not2d = ~d & mask;
 
-	ret = regmap_update_bits(rcg->clkr.regmap, RCG_D_OFFSET(rcg), mask,
-				 not2d);
-	if (ret)
-		return ret;
+	return regmap_update_bits(rcg->clkr.regmap, RCG_D_OFFSET(rcg), mask,
+				  not2d);
+}
 
-	return update_config(rcg);
+static int clk_rcg2_set_duty_cycle(struct clk_hw *hw, struct clk_duty *duty)
+{
+	int ret = __clk_rcg2_set_duty_cycle(hw, duty);
+
+	return ret ? ret : update_config(to_clk_rcg2(hw));
+}
+
+static int clk_rcg2_set_gp_duty_cycle(struct clk_hw *hw, struct clk_duty *duty)
+{
+	int ret = __clk_rcg2_set_duty_cycle(hw, duty);
+
+	return ret ? ret : update_config_gp(to_clk_rcg2(hw));
 }
 
 const struct clk_ops clk_rcg2_ops = {
@@ -639,7 +675,7 @@ const struct clk_ops clk_rcg2_gp_ops = {
 	.determine_rate = clk_rcg2_determine_gp_rate,
 	.set_rate = clk_rcg2_set_gp_rate,
 	.get_duty_cycle = clk_rcg2_get_duty_cycle,
-	.set_duty_cycle = clk_rcg2_set_duty_cycle,
+	.set_duty_cycle = clk_rcg2_set_gp_duty_cycle,
 };
 EXPORT_SYMBOL_GPL(clk_rcg2_gp_ops);
 
