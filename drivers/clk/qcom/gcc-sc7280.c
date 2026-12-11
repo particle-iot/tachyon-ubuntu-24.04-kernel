@@ -1519,7 +1519,7 @@ static struct clk_branch gcc_disp_sf_axi_clk = {
 
 static struct clk_branch gcc_gp1_clk = {
 	.halt_reg = 0x64000,
-	.halt_check = BRANCH_HALT,
+	.halt_check = BRANCH_HALT_SKIP,
 	.clkr = {
 		.enable_reg = 0x64000,
 		.enable_mask = BIT(0),
@@ -1537,7 +1537,7 @@ static struct clk_branch gcc_gp1_clk = {
 
 static struct clk_branch gcc_gp2_clk = {
 	.halt_reg = 0x65000,
-	.halt_check = BRANCH_HALT,
+	.halt_check = BRANCH_HALT_SKIP,
 	.clkr = {
 		.enable_reg = 0x65000,
 		.enable_mask = BIT(0),
@@ -1555,7 +1555,7 @@ static struct clk_branch gcc_gp2_clk = {
 
 static struct clk_branch gcc_gp3_clk = {
 	.halt_reg = 0x66000,
-	.halt_check = BRANCH_HALT,
+	.halt_check = BRANCH_HALT_SKIP,
 	.clkr = {
 		.enable_reg = 0x66000,
 		.enable_mask = BIT(0),
