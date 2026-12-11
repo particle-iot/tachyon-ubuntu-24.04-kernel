@@ -14,7 +14,6 @@
 #include <linux/rational.h>
 #include <linux/regmap.h>
 #include <linux/math64.h>
-#include <linux/gcd.h>
 #include <linux/minmax.h>
 #include <linux/slab.h>
 
@@ -300,65 +299,39 @@ static int clk_rcg2_determine_floor_rate(struct clk_hw *hw,
 }
 
 /**
- * clk_rcg2_split_div() - Split multiplier that doesn't fit in n neither in pre_div.
+ * clk_rcg2_calc_mnd() - Pick the pre-divider and N for a general purpose clock.
  *
- * @multiplier: Multiplier to split between n and pre_div.
- * @pre_div: Pointer to pre divisor value.
- * @n: Pointer to n divisor value.
- * @pre_div_max: Pre divisor maximum value.
+ * @parent_rate: Parent clock rate.
+ * @rate: Requested rate.
+ * @f: Frequency table entry to fill in, with plain divider values.
+ * @mnd_max: Largest value the M/N:D registers can hold.
+ * @pre_div_max: Largest pre-divider.
+ *
+ * GP clocks are used as PWM outputs, so M is fixed at 1 and every period has
+ * the same length. N is kept at or below half the register range, so that 2D
+ * can express any duty cycle up to 100%. The smallest pre-divider that keeps
+ * N in range gives the finest duty cycle resolution. Rates below the range
+ * get the largest dividers.
  */
-static inline void clk_rcg2_split_div(int multiplier, unsigned int *pre_div,
-				      u16 *n, unsigned int pre_div_max)
-{
-	*n = mult_frac(multiplier * *n, *pre_div, pre_div_max);
-	*pre_div = pre_div_max;
-}
-
 static void clk_rcg2_calc_mnd(u64 parent_rate, u64 rate, struct freq_tbl *f,
-			unsigned int mnd_max, unsigned int pre_div_max)
+			      unsigned int mnd_max, unsigned int pre_div_max)
 {
-	int i = 2;
-	unsigned int pre_div = 1;
-	unsigned long rates_gcd, scaled_parent_rate;
-	u16 m, n = 1, n_candidate = 1, n_max;
+	unsigned int n_max = (mnd_max + 1) / 2;
+	unsigned int pre_div;
+	u64 div, n;
 
-	rates_gcd = gcd(parent_rate, rate);
-	m = div64_u64(rate, rates_gcd);
-	scaled_parent_rate = div64_u64(parent_rate, rates_gcd);
-	while (scaled_parent_rate > (mnd_max + m) * pre_div_max) {
-		// we're exceeding divisor's range, trying lower scale.
-		if (m > 1) {
-			m--;
-			scaled_parent_rate = mult_frac(scaled_parent_rate, m, (m + 1));
-		} else {
-			// cannot lower scale, just set max divisor values.
-			f->n = mnd_max + m;
-			f->pre_div = pre_div_max;
-			f->m = m;
-			return;
-		}
-	}
+	div = DIV64_U64_ROUND_CLOSEST(parent_rate, max_t(u64, rate, 1));
+	div = max_t(u64, div, 1);
 
-	n_max = m + mnd_max;
+	for (pre_div = 1; pre_div < pre_div_max; pre_div++)
+		if (DIV64_U64_ROUND_CLOSEST(div, pre_div) <= n_max)
+			break;
 
-	while (scaled_parent_rate > 1) {
-		while (scaled_parent_rate % i == 0) {
-			n_candidate *= i;
-			if (n_candidate < n_max)
-				n = n_candidate;
-			else if (pre_div * i < pre_div_max)
-				pre_div *= i;
-			else
-				clk_rcg2_split_div(i, &pre_div, &n, pre_div_max);
+	n = clamp_t(u64, DIV64_U64_ROUND_CLOSEST(div, pre_div), 1, n_max);
 
-			scaled_parent_rate /= i;
-		}
-		i++;
-	}
-
-	f->m = m;
+	f->m = 1;
 	f->n = n;
-	f->pre_div = pre_div > 1 ? pre_div : 0;
+	f->pre_div = pre_div;
 }
 
 static int clk_rcg2_determine_gp_rate(struct clk_hw *hw,
