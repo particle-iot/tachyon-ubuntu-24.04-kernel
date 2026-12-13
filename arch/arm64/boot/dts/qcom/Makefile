@@ -14,6 +14,9 @@ qcm6490-tachyon-pwm-gpio78-ovl-dtbs := qcm6490-tachyon.dtb \
 dtb-$(CONFIG_ARCH_QCOM)	+= qcm6490-tachyon-pwm-gpio106-ovl.dtb
 qcm6490-tachyon-pwm-gpio106-ovl-dtbs := qcm6490-tachyon.dtb \
 	qcm6490-tachyon-pwm-gpio106.dtbo
+# Installed by dtbs_install so users can copy them to dtb_a.
+dtb-$(CONFIG_ARCH_QCOM)	+= qcm6490-tachyon-pwm-gpio78.dtbo
+dtb-$(CONFIG_ARCH_QCOM)	+= qcm6490-tachyon-pwm-gpio106.dtbo
 #dtb-$(CONFIG_ARCH_QCOM)	+= qcom-dtb-metadata.dtb
 #dtb-$(CONFIG_ARCH_QCOM)	+= apq8016-sbc.dtb
 
