@@ -76,6 +76,37 @@ static int clk_rcg2_is_enabled(struct clk_hw *hw)
 	return (cmd & CMD_ROOT_OFF) == 0;
 }
 
+static int clk_rcg2_set_force_enable(struct clk_hw *hw)
+{
+	struct clk_rcg2 *rcg = to_clk_rcg2(hw);
+	const char *name = clk_hw_get_name(hw);
+	int ret, count;
+
+	ret = regmap_update_bits(rcg->clkr.regmap, rcg->cmd_rcgr + CMD_REG,
+				 CMD_ROOT_EN, CMD_ROOT_EN);
+	if (ret)
+		return ret;
+
+	/* wait for RCG to turn ON */
+	for (count = 500; count > 0; count--) {
+		if (clk_rcg2_is_enabled(hw))
+			return 0;
+
+		udelay(1);
+	}
+
+	pr_err("%s: RCG did not turn on\n", name);
+	return -ETIMEDOUT;
+}
+
+static int clk_rcg2_clear_force_enable(struct clk_hw *hw)
+{
+	struct clk_rcg2 *rcg = to_clk_rcg2(hw);
+
+	return regmap_update_bits(rcg->clkr.regmap, rcg->cmd_rcgr + CMD_REG,
+					CMD_ROOT_EN, 0);
+}
+
 static u8 __clk_rcg2_get_parent(struct clk_hw *hw, u32 cfg)
 {
 	struct clk_rcg2 *rcg = to_clk_rcg2(hw);
@@ -134,6 +165,28 @@ static int update_config(struct clk_rcg2 *rcg)
 
 	WARN(1, "%s: rcg didn't update its configuration.", name);
 	return -EBUSY;
+}
+
+/*
+ * A GP clock can run at a few tens of Hz, and its RCG takes a new
+ * configuration, clearing CMD_UPDATE, up to about seven output periods
+ * later: 180 ms at 39 Hz.
+ */
+#define GP_UPDATE_TIMEOUT_US	500000
+
+static int wait_update_gp(struct clk_rcg2 *rcg)
+{
+	u32 cmd;
+	int ret;
+
+	ret = regmap_read_poll_timeout(rcg->clkr.regmap,
+				       rcg->cmd_rcgr + CMD_REG, cmd,
+				       !(cmd & CMD_UPDATE), 100,
+				       GP_UPDATE_TIMEOUT_US);
+	WARN(ret, "%s: rcg didn't update its configuration.",
+	     clk_hw_get_name(&rcg->clkr.hw));
+
+	return ret;
 }
 
 static int clk_rcg2_set_parent(struct clk_hw *hw, u8 index)
@@ -496,26 +549,6 @@ static int clk_rcg2_configure(struct clk_rcg2 *rcg, const struct freq_tbl *f)
 	return update_config(rcg);
 }
 
-static int clk_rcg2_configure_gp(struct clk_rcg2 *rcg, const struct freq_tbl *f)
-{
-	u32 cfg;
-	int ret;
-
-	ret = regmap_read(rcg->clkr.regmap, RCG_CFG_OFFSET(rcg), &cfg);
-	if (ret)
-		return ret;
-
-	ret = __clk_rcg2_configure_mnd(rcg, f, &cfg);
-	if (ret)
-		return ret;
-
-	ret = regmap_write(rcg->clkr.regmap, RCG_CFG_OFFSET(rcg), cfg);
-	if (ret)
-		return ret;
-
-	return update_config(rcg);
-}
-
 static int __clk_rcg2_set_rate(struct clk_hw *hw, unsigned long rate,
 			       enum freq_policy policy)
 {
@@ -543,22 +576,6 @@ static int clk_rcg2_set_rate(struct clk_hw *hw, unsigned long rate,
 			    unsigned long parent_rate)
 {
 	return __clk_rcg2_set_rate(hw, rate, CEIL);
-}
-
-static int clk_rcg2_set_gp_rate(struct clk_hw *hw, unsigned long rate,
-			    unsigned long parent_rate)
-{
-	struct clk_rcg2 *rcg = to_clk_rcg2(hw);
-	int mnd_max = BIT(rcg->mnd_width) - 1;
-	int hid_max = BIT(rcg->hid_width) - 1;
-	struct freq_tbl f_tbl = {}, *f = &f_tbl;
-	int ret;
-
-	clk_rcg2_calc_mnd(parent_rate, rate, f, mnd_max, hid_max / 2);
-	convert_to_reg_val(f);
-	ret = clk_rcg2_configure_gp(rcg, f);
-
-	return ret;
 }
 
 static int clk_rcg2_set_floor_rate(struct clk_hw *hw, unsigned long rate,
@@ -615,11 +632,10 @@ static int clk_rcg2_get_duty_cycle(struct clk_hw *hw, struct clk_duty *duty)
 	return 0;
 }
 
-static int clk_rcg2_set_duty_cycle(struct clk_hw *hw, struct clk_duty *duty)
+static int __clk_rcg2_set_duty_cycle(struct clk_hw *hw, struct clk_duty *duty)
 {
 	struct clk_rcg2 *rcg = to_clk_rcg2(hw);
 	u32 notn_m, n, m, d, not2d, mask, cfg;
-	int ret;
 
 	/* Duty-cycle cannot be modified for non-MND RCGs */
 	if (!rcg->mnd_width)
@@ -653,12 +669,124 @@ static int clk_rcg2_set_duty_cycle(struct clk_hw *hw, struct clk_duty *duty)
 
 	not2d = ~d & mask;
 
-	ret = regmap_update_bits(rcg->clkr.regmap, RCG_D_OFFSET(rcg), mask,
-				 not2d);
+	return regmap_update_bits(rcg->clkr.regmap, RCG_D_OFFSET(rcg), mask,
+				  not2d);
+}
+
+static int clk_rcg2_set_duty_cycle(struct clk_hw *hw, struct clk_duty *duty)
+{
+	int ret = __clk_rcg2_set_duty_cycle(hw, duty);
+
+	return ret ? ret : update_config(to_clk_rcg2(hw));
+}
+
+static int update_config_gp(struct clk_rcg2 *rcg)
+{
+	return regmap_update_bits(rcg->clkr.regmap, rcg->cmd_rcgr + CMD_REG,
+				  CMD_UPDATE, CMD_UPDATE);
+}
+
+/*
+ * Keep the RCG of a GP clock running from prepare to unprepare, and let
+ * enable and disable only gate the branch. An RCG that stops during an update
+ * can lose the update or never finish it.
+ */
+static int clk_rcg2_prepare_gp(struct clk_hw *hw)
+{
+	struct clk_rcg2 *rcg = to_clk_rcg2(hw);
+	int ret;
+
+	ret = clk_rcg2_set_force_enable(hw);
 	if (ret)
 		return ret;
 
-	return update_config(rcg);
+	/* Apply what was written while the clock was not prepared */
+	ret = update_config_gp(rcg);
+	if (!ret)
+		ret = wait_update_gp(rcg);
+	if (ret)
+		clk_rcg2_clear_force_enable(hw);
+
+	return ret;
+}
+
+static void clk_rcg2_unprepare_gp(struct clk_hw *hw)
+{
+	wait_update_gp(to_clk_rcg2(hw));
+	clk_rcg2_clear_force_enable(hw);
+}
+
+/* Program the duty cycle and, unless @f is NULL, the dividers of a GP clock */
+static int clk_rcg2_configure_gp(struct clk_hw *hw, const struct freq_tbl *f,
+				 struct clk_duty *duty)
+{
+	struct clk_rcg2 *rcg = to_clk_rcg2(hw);
+	bool prepared = clk_hw_is_prepared(hw);
+	u32 cfg;
+	int ret;
+
+	/*
+	 * Registers written during an update are not part of it, and setting
+	 * CMD_UPDATE again does not add them.
+	 */
+	if (prepared) {
+		ret = wait_update_gp(rcg);
+		if (ret)
+			return ret;
+	}
+
+	if (f) {
+		ret = regmap_read(rcg->clkr.regmap, RCG_CFG_OFFSET(rcg), &cfg);
+		if (ret)
+			return ret;
+
+		ret = __clk_rcg2_configure_mnd(rcg, f, &cfg);
+		if (ret)
+			return ret;
+
+		ret = regmap_write(rcg->clkr.regmap, RCG_CFG_OFFSET(rcg), cfg);
+		if (ret)
+			return ret;
+	}
+
+	ret = __clk_rcg2_set_duty_cycle(hw, duty);
+	if (ret || !prepared)
+		return ret;
+
+	ret = update_config_gp(rcg);
+	if (ret)
+		return ret;
+
+	/*
+	 * The caller holds the prepare lock, which blocks all other users of
+	 * the clock framework, so let a running clock switch over on its own.
+	 * A clock that is off would start with the previous configuration if
+	 * it was enabled before the update is done.
+	 */
+	if (clk_hw_is_enabled(hw))
+		return 0;
+
+	return wait_update_gp(rcg);
+}
+
+static int clk_rcg2_set_gp_duty_cycle(struct clk_hw *hw, struct clk_duty *duty)
+{
+	return clk_rcg2_configure_gp(hw, NULL, duty);
+}
+
+static int clk_rcg2_set_gp_rate(struct clk_hw *hw, unsigned long rate,
+			    unsigned long parent_rate)
+{
+	struct clk_rcg2 *rcg = to_clk_rcg2(hw);
+	int mnd_max = BIT(rcg->mnd_width) - 1;
+	int hid_max = BIT(rcg->hid_width) - 1;
+	struct freq_tbl f_tbl = {}, *f = &f_tbl;
+	struct clk_duty duty = { .num = 1, .den = 2 };
+
+	clk_rcg2_calc_mnd(parent_rate, rate, f, mnd_max, hid_max / 2);
+	convert_to_reg_val(f);
+
+	return clk_rcg2_configure_gp(hw, f, &duty);
 }
 
 const struct clk_ops clk_rcg2_ops = {
@@ -674,15 +802,20 @@ const struct clk_ops clk_rcg2_ops = {
 };
 EXPORT_SYMBOL_GPL(clk_rcg2_ops);
 
+/*
+ * No .is_enabled: the RCG also runs while the clock is disabled. Without it
+ * clk_hw_is_enabled() returns the enable count.
+ */
 const struct clk_ops clk_rcg2_gp_ops = {
-	.is_enabled = clk_rcg2_is_enabled,
+	.prepare = clk_rcg2_prepare_gp,
+	.unprepare = clk_rcg2_unprepare_gp,
 	.get_parent = clk_rcg2_get_parent,
 	.set_parent = clk_rcg2_set_parent,
 	.recalc_rate = clk_rcg2_recalc_gp_rate,
 	.determine_rate = clk_rcg2_determine_gp_rate,
 	.set_rate = clk_rcg2_set_gp_rate,
 	.get_duty_cycle = clk_rcg2_get_duty_cycle,
-	.set_duty_cycle = clk_rcg2_set_duty_cycle,
+	.set_duty_cycle = clk_rcg2_set_gp_duty_cycle,
 };
 EXPORT_SYMBOL_GPL(clk_rcg2_gp_ops);
 
@@ -1165,37 +1298,6 @@ const struct clk_ops clk_gfx3d_ops = {
 	.determine_rate = clk_gfx3d_determine_rate,
 };
 EXPORT_SYMBOL_GPL(clk_gfx3d_ops);
-
-static int clk_rcg2_set_force_enable(struct clk_hw *hw)
-{
-	struct clk_rcg2 *rcg = to_clk_rcg2(hw);
-	const char *name = clk_hw_get_name(hw);
-	int ret, count;
-
-	ret = regmap_update_bits(rcg->clkr.regmap, rcg->cmd_rcgr + CMD_REG,
-				 CMD_ROOT_EN, CMD_ROOT_EN);
-	if (ret)
-		return ret;
-
-	/* wait for RCG to turn ON */
-	for (count = 500; count > 0; count--) {
-		if (clk_rcg2_is_enabled(hw))
-			return 0;
-
-		udelay(1);
-	}
-
-	pr_err("%s: RCG did not turn on\n", name);
-	return -ETIMEDOUT;
-}
-
-static int clk_rcg2_clear_force_enable(struct clk_hw *hw)
-{
-	struct clk_rcg2 *rcg = to_clk_rcg2(hw);
-
-	return regmap_update_bits(rcg->clkr.regmap, rcg->cmd_rcgr + CMD_REG,
-					CMD_ROOT_EN, 0);
-}
 
 static int
 clk_rcg2_shared_force_enable_clear(struct clk_hw *hw, const struct freq_tbl *f)
