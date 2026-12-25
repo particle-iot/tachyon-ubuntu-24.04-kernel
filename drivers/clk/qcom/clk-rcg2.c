@@ -782,9 +782,25 @@ static int clk_rcg2_set_gp_rate(struct clk_hw *hw, unsigned long rate,
 	int hid_max = BIT(rcg->hid_width) - 1;
 	struct freq_tbl f_tbl = {}, *f = &f_tbl;
 	struct clk_duty duty = { .num = 1, .den = 2 };
+	struct freq_tbl cur = {};
+	u32 not2d;
 
 	clk_rcg2_calc_mnd(parent_rate, rate, f, mnd_max, hid_max / 2);
 	convert_to_reg_val(f);
+
+	if (clk_rcg2_get_gp_config(rcg, &cur)) {
+		/*
+		 * Every update interrupts the output for a few periods, and
+		 * pwm-clk sets the rate also when only the duty cycle changes.
+		 */
+		if (cur.pre_div == f->pre_div && cur.m == f->m && cur.n == f->n)
+			return 0;
+
+		/* Keep the duty cycle */
+		regmap_read(rcg->clkr.regmap, RCG_D_OFFSET(rcg), &not2d);
+		duty.num = ~not2d & mnd_max;
+		duty.den = 2 * cur.n;
+	}
 
 	return clk_rcg2_configure_gp(hw, f, &duty);
 }
