@@ -14,7 +14,6 @@
 #include <linux/rational.h>
 #include <linux/regmap.h>
 #include <linux/math64.h>
-#include <linux/gcd.h>
 #include <linux/minmax.h>
 #include <linux/slab.h>
 
@@ -300,65 +299,82 @@ static int clk_rcg2_determine_floor_rate(struct clk_hw *hw,
 }
 
 /**
- * clk_rcg2_split_div() - Split multiplier that doesn't fit in n neither in pre_div.
+ * clk_rcg2_calc_mnd() - Pick the pre-divider and N for a general purpose clock.
  *
- * @multiplier: Multiplier to split between n and pre_div.
- * @pre_div: Pointer to pre divisor value.
- * @n: Pointer to n divisor value.
- * @pre_div_max: Pre divisor maximum value.
+ * @parent_rate: Parent clock rate.
+ * @rate: Requested rate.
+ * @f: Frequency table entry to fill in, with plain divider values.
+ * @mnd_max: Largest value the M/N:D registers can hold.
+ * @pre_div_max: Largest pre-divider.
+ *
+ * GP clocks are used as PWM outputs, so M is fixed at 1 and every period has
+ * the same length. N is kept at or below half the register range, so that 2D
+ * can express any duty cycle up to 100%, and at or above 2, because N = M
+ * bypasses the counter and with it the duty cycle. The smallest pre-divider
+ * that keeps N in range gives the finest duty cycle resolution. Rates outside
+ * the range get the nearest one.
  */
-static inline void clk_rcg2_split_div(int multiplier, unsigned int *pre_div,
-				      u16 *n, unsigned int pre_div_max)
+static void clk_rcg2_calc_mnd(u64 parent_rate, u64 rate, struct freq_tbl *f,
+			      unsigned int mnd_max, unsigned int pre_div_max)
 {
-	*n = mult_frac(multiplier * *n, *pre_div, pre_div_max);
-	*pre_div = pre_div_max;
+	unsigned int n_max = (mnd_max + 1) / 2;
+	unsigned int pre_div;
+	u64 div, n;
+
+	div = DIV64_U64_ROUND_CLOSEST(parent_rate, max_t(u64, rate, 1));
+	div = max_t(u64, div, 1);
+
+	for (pre_div = 1; pre_div < pre_div_max; pre_div++)
+		if (DIV64_U64_ROUND_CLOSEST(div, pre_div) <= n_max)
+			break;
+
+	n = clamp_t(u64, DIV64_U64_ROUND_CLOSEST(div, pre_div), 2, n_max);
+
+	f->m = 1;
+	f->n = n;
+	f->pre_div = pre_div;
 }
 
-static void clk_rcg2_calc_mnd(u64 parent_rate, u64 rate, struct freq_tbl *f,
-			unsigned int mnd_max, unsigned int pre_div_max)
+/*
+ * The clock framework passes the rate from determine_rate() on to set_rate(),
+ * which computes the dividers again. At a few tens of Hz a rate that is
+ * truncated like in calc_rate() gives other dividers, so round it.
+ */
+static unsigned long calc_gp_rate(u64 parent_rate, const struct freq_tbl *f)
 {
-	int i = 2;
-	unsigned int pre_div = 1;
-	unsigned long rates_gcd, scaled_parent_rate;
-	u16 m, n = 1, n_candidate = 1, n_max;
+	/* pre_div is a register value here: (pre_div + 1) / 2, or 1 if it is 0 */
+	u32 div = f->pre_div ? f->pre_div + 1 : 2;
 
-	rates_gcd = gcd(parent_rate, rate);
-	m = div64_u64(rate, rates_gcd);
-	scaled_parent_rate = div64_u64(parent_rate, rates_gcd);
-	while (scaled_parent_rate > (mnd_max + m) * pre_div_max) {
-		// we're exceeding divisor's range, trying lower scale.
-		if (m > 1) {
-			m--;
-			scaled_parent_rate = mult_frac(scaled_parent_rate, m, (m + 1));
-		} else {
-			// cannot lower scale, just set max divisor values.
-			f->n = mnd_max + m;
-			f->pre_div = pre_div_max;
-			f->m = m;
-			return;
-		}
-	}
+	return DIV64_U64_ROUND_CLOSEST(parent_rate * 2 * f->m,
+				       (u64)div * f->n);
+}
 
-	n_max = m + mnd_max;
+/* Read the dividers back. Returns false if the M/N:D counter is bypassed. */
+static bool clk_rcg2_get_gp_config(struct clk_rcg2 *rcg, struct freq_tbl *f)
+{
+	u32 mask = BIT(rcg->mnd_width) - 1;
+	u32 cfg, m, notn_m;
 
-	while (scaled_parent_rate > 1) {
-		while (scaled_parent_rate % i == 0) {
-			n_candidate *= i;
-			if (n_candidate < n_max)
-				n = n_candidate;
-			else if (pre_div * i < pre_div_max)
-				pre_div *= i;
-			else
-				clk_rcg2_split_div(i, &pre_div, &n, pre_div_max);
+	regmap_read(rcg->clkr.regmap, RCG_CFG_OFFSET(rcg), &cfg);
+	regmap_read(rcg->clkr.regmap, RCG_M_OFFSET(rcg), &m);
+	regmap_read(rcg->clkr.regmap, RCG_N_OFFSET(rcg), &notn_m);
 
-			scaled_parent_rate /= i;
-		}
-		i++;
-	}
+	f->pre_div = cfg & (BIT(rcg->hid_width) - 1);
+	f->m = m & mask;
+	f->n = (~notn_m + m) & mask;
 
-	f->m = m;
-	f->n = n;
-	f->pre_div = pre_div > 1 ? pre_div : 0;
+	return cfg & CFG_MODE_MASK;
+}
+
+static unsigned long
+clk_rcg2_recalc_gp_rate(struct clk_hw *hw, unsigned long parent_rate)
+{
+	struct freq_tbl f = {};
+
+	if (!clk_rcg2_get_gp_config(to_clk_rcg2(hw), &f))
+		return clk_rcg2_recalc_rate(hw, parent_rate);
+
+	return calc_gp_rate(parent_rate, &f);
 }
 
 static int clk_rcg2_determine_gp_rate(struct clk_hw *hw,
@@ -378,7 +394,7 @@ static int clk_rcg2_determine_gp_rate(struct clk_hw *hw,
 
 	clk_rcg2_calc_mnd(parent_rate, req->rate, f, mnd_max, hid_max / 2);
 	convert_to_reg_val(f);
-	req->rate = calc_rate(parent_rate, f->m, f->n, f->n, f->pre_div);
+	req->rate = calc_gp_rate(parent_rate, f);
 
 	return 0;
 }
@@ -662,7 +678,7 @@ const struct clk_ops clk_rcg2_gp_ops = {
 	.is_enabled = clk_rcg2_is_enabled,
 	.get_parent = clk_rcg2_get_parent,
 	.set_parent = clk_rcg2_set_parent,
-	.recalc_rate = clk_rcg2_recalc_rate,
+	.recalc_rate = clk_rcg2_recalc_gp_rate,
 	.determine_rate = clk_rcg2_determine_gp_rate,
 	.set_rate = clk_rcg2_set_gp_rate,
 	.get_duty_cycle = clk_rcg2_get_duty_cycle,
