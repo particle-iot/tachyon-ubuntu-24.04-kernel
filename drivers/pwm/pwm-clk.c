@@ -57,8 +57,11 @@ static int pwm_clk_apply(struct pwm_chip *chip, struct pwm_device *pwm,
 	 * output does not start with the previous settings. They are two
 	 * separate calls, so changing both while the clock is on is not
 	 * atomic.
+	 *
+	 * Periods are often a rounded down 1 / rate, so rounding the rate up
+	 * would give the next Hz.
 	 */
-	rate = DIV64_U64_ROUND_UP(NSEC_PER_SEC, period);
+	rate = max_t(u64, DIV64_U64_ROUND_CLOSEST(NSEC_PER_SEC, period), 1);
 	ret = clk_set_rate(pcchip->clk, rate);
 	if (ret)
 		return ret;
