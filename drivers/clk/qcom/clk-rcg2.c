@@ -8,6 +8,7 @@
 #include <linux/err.h>
 #include <linux/bug.h>
 #include <linux/export.h>
+#include <linux/clk.h>
 #include <linux/clk-provider.h>
 #include <linux/delay.h>
 #include <linux/rational.h>
@@ -32,6 +33,7 @@
 
 #define CFG_REG			0x4
 #define CFG_SRC_DIV_SHIFT	0
+#define CFG_SRC_DIV_LENGTH	8
 #define CFG_SRC_SEL_SHIFT	8
 #define CFG_SRC_SEL_MASK	(0x7 << CFG_SRC_SEL_SHIFT)
 #define CFG_MODE_SHIFT		12
@@ -72,6 +74,37 @@ static int clk_rcg2_is_enabled(struct clk_hw *hw)
 		return ret;
 
 	return (cmd & CMD_ROOT_OFF) == 0;
+}
+
+static int clk_rcg2_set_force_enable(struct clk_hw *hw)
+{
+	struct clk_rcg2 *rcg = to_clk_rcg2(hw);
+	const char *name = clk_hw_get_name(hw);
+	int ret, count;
+
+	ret = regmap_update_bits(rcg->clkr.regmap, rcg->cmd_rcgr + CMD_REG,
+				 CMD_ROOT_EN, CMD_ROOT_EN);
+	if (ret)
+		return ret;
+
+	/* wait for RCG to turn ON */
+	for (count = 500; count > 0; count--) {
+		if (clk_rcg2_is_enabled(hw))
+			return 0;
+
+		udelay(1);
+	}
+
+	pr_err("%s: RCG did not turn on\n", name);
+	return -ETIMEDOUT;
+}
+
+static int clk_rcg2_clear_force_enable(struct clk_hw *hw)
+{
+	struct clk_rcg2 *rcg = to_clk_rcg2(hw);
+
+	return regmap_update_bits(rcg->clkr.regmap, rcg->cmd_rcgr + CMD_REG,
+					CMD_ROOT_EN, 0);
 }
 
 static u8 __clk_rcg2_get_parent(struct clk_hw *hw, u32 cfg)
@@ -134,6 +167,28 @@ static int update_config(struct clk_rcg2 *rcg)
 	return -EBUSY;
 }
 
+/*
+ * A GP clock can run at a few tens of Hz, and its RCG takes a new
+ * configuration, clearing CMD_UPDATE, up to about seven output periods
+ * later: 180 ms at 39 Hz.
+ */
+#define GP_UPDATE_TIMEOUT_US	500000
+
+static int wait_update_gp(struct clk_rcg2 *rcg)
+{
+	u32 cmd;
+	int ret;
+
+	ret = regmap_read_poll_timeout(rcg->clkr.regmap,
+				       rcg->cmd_rcgr + CMD_REG, cmd,
+				       !(cmd & CMD_UPDATE), 100,
+				       GP_UPDATE_TIMEOUT_US);
+	WARN(ret, "%s: rcg didn't update its configuration.",
+	     clk_hw_get_name(&rcg->clkr.hw));
+
+	return ret;
+}
+
 static int clk_rcg2_set_parent(struct clk_hw *hw, u8 index)
 {
 	struct clk_rcg2 *rcg = to_clk_rcg2(hw);
@@ -148,12 +203,32 @@ static int clk_rcg2_set_parent(struct clk_hw *hw, u8 index)
 	return update_config(rcg);
 }
 
-/*
- * Calculate m/n:d rate
+/**
+ * convert_to_reg_val() - Convert divisor values to hardware values.
+ *
+ * @f: Frequency table with pure m/n/pre_div parameters.
+ */
+static void convert_to_reg_val(struct freq_tbl *f)
+{
+	f->pre_div *= 2;
+	f->pre_div -= 1;
+}
+
+/**
+ * calc_rate() - Calculate rate based on m/n:d values
+ *
+ * @rate: Parent rate.
+ * @m: Multiplier.
+ * @n: Divisor.
+ * @mode: Use zero to ignore m/n calculation.
+ * @hid_div: Pre divisor register value. Pre divisor value
+ *                  relates to hid_div as pre_div = (hid_div + 1) / 2.
+ *
+ * Return calculated rate according to formula:
  *
  *          parent_rate     m
  *   rate = ----------- x  ---
- *            hid_div       n
+ *            pre_div       n
  */
 static unsigned long
 calc_rate(unsigned long rate, u32 m, u32 n, u32 mode, u32 hid_div)
@@ -276,15 +351,126 @@ static int clk_rcg2_determine_floor_rate(struct clk_hw *hw,
 	return _freq_tbl_determine_rate(hw, rcg->freq_tbl, req, FLOOR);
 }
 
-static int __clk_rcg2_configure(struct clk_rcg2 *rcg, const struct freq_tbl *f,
-				u32 *_cfg)
+/**
+ * clk_rcg2_calc_mnd() - Pick the pre-divider and N for a general purpose clock.
+ *
+ * @parent_rate: Parent clock rate.
+ * @rate: Requested rate.
+ * @f: Frequency table entry to fill in, with plain divider values.
+ * @mnd_max: Largest value the M/N:D registers can hold.
+ * @pre_div_max: Largest pre-divider.
+ *
+ * GP clocks are used as PWM outputs, so M is fixed at 1 and every period has
+ * the same length. N is kept at or below half the register range, so that 2D
+ * can express any duty cycle up to 100%, and at or above 2, because N = M
+ * bypasses the counter and with it the duty cycle. The smallest pre-divider
+ * that keeps N in range gives the finest duty cycle resolution. Rates outside
+ * the range get the nearest one.
+ */
+static void clk_rcg2_calc_mnd(u64 parent_rate, u64 rate, struct freq_tbl *f,
+			      unsigned int mnd_max, unsigned int pre_div_max)
 {
-	u32 cfg, mask, d_val, not2d_val, n_minus_m;
+	unsigned int n_max = (mnd_max + 1) / 2;
+	unsigned int pre_div;
+	u64 div, n;
+
+	div = DIV64_U64_ROUND_CLOSEST(parent_rate, max_t(u64, rate, 1));
+	div = max_t(u64, div, 1);
+
+	for (pre_div = 1; pre_div < pre_div_max; pre_div++)
+		if (DIV64_U64_ROUND_CLOSEST(div, pre_div) <= n_max)
+			break;
+
+	n = clamp_t(u64, DIV64_U64_ROUND_CLOSEST(div, pre_div), 2, n_max);
+
+	f->m = 1;
+	f->n = n;
+	f->pre_div = pre_div;
+}
+
+/*
+ * The clock framework passes the rate from determine_rate() on to set_rate(),
+ * which computes the dividers again. At a few tens of Hz a rate that is
+ * truncated like in calc_rate() gives other dividers, so round it.
+ */
+static unsigned long calc_gp_rate(u64 parent_rate, const struct freq_tbl *f)
+{
+	/* pre_div is a register value here: (pre_div + 1) / 2, or 1 if it is 0 */
+	u32 div = f->pre_div ? f->pre_div + 1 : 2;
+
+	return DIV64_U64_ROUND_CLOSEST(parent_rate * 2 * f->m,
+				       (u64)div * f->n);
+}
+
+/* Read the dividers back. Returns false if the M/N:D counter is bypassed. */
+static bool clk_rcg2_get_gp_config(struct clk_rcg2 *rcg, struct freq_tbl *f)
+{
+	u32 mask = BIT(rcg->mnd_width) - 1;
+	u32 cfg, m, notn_m;
+
+	regmap_read(rcg->clkr.regmap, RCG_CFG_OFFSET(rcg), &cfg);
+	regmap_read(rcg->clkr.regmap, RCG_M_OFFSET(rcg), &m);
+	regmap_read(rcg->clkr.regmap, RCG_N_OFFSET(rcg), &notn_m);
+
+	f->pre_div = cfg & (BIT(rcg->hid_width) - 1);
+	f->m = m & mask;
+	f->n = (~notn_m + m) & mask;
+
+	return cfg & CFG_MODE_MASK;
+}
+
+static unsigned long
+clk_rcg2_recalc_gp_rate(struct clk_hw *hw, unsigned long parent_rate)
+{
+	struct freq_tbl f = {};
+
+	if (!clk_rcg2_get_gp_config(to_clk_rcg2(hw), &f))
+		return clk_rcg2_recalc_rate(hw, parent_rate);
+
+	return calc_gp_rate(parent_rate, &f);
+}
+
+static int clk_rcg2_determine_gp_rate(struct clk_hw *hw,
+				   struct clk_rate_request *req)
+{
+	struct clk_rcg2 *rcg = to_clk_rcg2(hw);
+	struct freq_tbl f_tbl = {}, *f = &f_tbl;
+	int mnd_max = BIT(rcg->mnd_width) - 1;
+	int hid_max = BIT(rcg->hid_width) - 1;
+	struct clk_hw *parent;
+	u64 parent_rate;
+
+	parent = clk_hw_get_parent(hw);
+	parent_rate = clk_get_rate(parent->clk);
+	if (!parent_rate)
+		return -EINVAL;
+
+	clk_rcg2_calc_mnd(parent_rate, req->rate, f, mnd_max, hid_max / 2);
+	convert_to_reg_val(f);
+	req->rate = calc_gp_rate(parent_rate, f);
+
+	return 0;
+}
+
+static int __clk_rcg2_configure_parent(struct clk_rcg2 *rcg, u8 src, u32 *_cfg)
+{
 	struct clk_hw *hw = &rcg->clkr.hw;
-	int ret, index = qcom_find_src_index(hw, rcg->parent_map, f->src);
+	int index = qcom_find_src_index(hw, rcg->parent_map, src);
 
 	if (index < 0)
 		return index;
+
+	*_cfg &= ~CFG_SRC_SEL_MASK;
+	*_cfg |= rcg->parent_map[index].cfg << CFG_SRC_SEL_SHIFT;
+
+	return 0;
+}
+
+static int __clk_rcg2_configure_mnd(struct clk_rcg2 *rcg, const struct freq_tbl *f,
+				u32 *_cfg)
+{
+	u32 cfg, mask, d_val, not2d_val, n_minus_m;
+	int ret;
 
 	if (rcg->mnd_width && f->n) {
 		mask = BIT(rcg->mnd_width) - 1;
@@ -314,9 +500,8 @@ static int __clk_rcg2_configure(struct clk_rcg2 *rcg, const struct freq_tbl *f,
 	}
 
 	mask = BIT(rcg->hid_width) - 1;
-	mask |= CFG_SRC_SEL_MASK | CFG_MODE_MASK | CFG_HW_CLK_CTRL_MASK;
+	mask |= CFG_MODE_MASK | CFG_HW_CLK_CTRL_MASK;
 	cfg = f->pre_div << CFG_SRC_DIV_SHIFT;
-	cfg |= rcg->parent_map[index].cfg << CFG_SRC_SEL_SHIFT;
 	if (rcg->mnd_width && f->n && (f->m != f->n))
 		cfg |= CFG_MODE_DUAL_EDGE;
 	if (rcg->hw_clk_ctrl)
@@ -324,6 +509,22 @@ static int __clk_rcg2_configure(struct clk_rcg2 *rcg, const struct freq_tbl *f,
 
 	*_cfg &= ~mask;
 	*_cfg |= cfg;
+
+	return 0;
+}
+
+static int __clk_rcg2_configure(struct clk_rcg2 *rcg, const struct freq_tbl *f,
+				u32 *_cfg)
+{
+	int ret;
+
+	ret = __clk_rcg2_configure_parent(rcg, f->src, _cfg);
+	if (ret)
+		return ret;
+
+	ret = __clk_rcg2_configure_mnd(rcg, f, _cfg);
+	if (ret)
+		return ret;
 
 	return 0;
 }
@@ -431,11 +632,10 @@ static int clk_rcg2_get_duty_cycle(struct clk_hw *hw, struct clk_duty *duty)
 	return 0;
 }
 
-static int clk_rcg2_set_duty_cycle(struct clk_hw *hw, struct clk_duty *duty)
+static int __clk_rcg2_set_duty_cycle(struct clk_hw *hw, struct clk_duty *duty)
 {
 	struct clk_rcg2 *rcg = to_clk_rcg2(hw);
-	u32 notn_m, n, m, d, not2d, mask, duty_per, cfg;
-	int ret;
+	u32 notn_m, n, m, d, not2d, mask, cfg;
 
 	/* Duty-cycle cannot be modified for non-MND RCGs */
 	if (!rcg->mnd_width)
@@ -453,10 +653,8 @@ static int clk_rcg2_set_duty_cycle(struct clk_hw *hw, struct clk_duty *duty)
 
 	n = (~(notn_m) + m) & mask;
 
-	duty_per = (duty->num * 100) / duty->den;
-
 	/* Calculate 2d value */
-	d = DIV_ROUND_CLOSEST(n * duty_per * 2, 100);
+	d = DIV_ROUND_CLOSEST_ULL((u64)n * duty->num * 2, duty->den);
 
 	/*
 	 * Check bit widths of 2d. If D is too big reduce duty cycle.
@@ -471,12 +669,140 @@ static int clk_rcg2_set_duty_cycle(struct clk_hw *hw, struct clk_duty *duty)
 
 	not2d = ~d & mask;
 
-	ret = regmap_update_bits(rcg->clkr.regmap, RCG_D_OFFSET(rcg), mask,
-				 not2d);
+	return regmap_update_bits(rcg->clkr.regmap, RCG_D_OFFSET(rcg), mask,
+				  not2d);
+}
+
+static int clk_rcg2_set_duty_cycle(struct clk_hw *hw, struct clk_duty *duty)
+{
+	int ret = __clk_rcg2_set_duty_cycle(hw, duty);
+
+	return ret ? ret : update_config(to_clk_rcg2(hw));
+}
+
+static int update_config_gp(struct clk_rcg2 *rcg)
+{
+	return regmap_update_bits(rcg->clkr.regmap, rcg->cmd_rcgr + CMD_REG,
+				  CMD_UPDATE, CMD_UPDATE);
+}
+
+/*
+ * Keep the RCG of a GP clock running from prepare to unprepare, and let
+ * enable and disable only gate the branch. An RCG that stops during an update
+ * can lose the update or never finish it.
+ */
+static int clk_rcg2_prepare_gp(struct clk_hw *hw)
+{
+	struct clk_rcg2 *rcg = to_clk_rcg2(hw);
+	int ret;
+
+	ret = clk_rcg2_set_force_enable(hw);
 	if (ret)
 		return ret;
 
-	return update_config(rcg);
+	/* Apply what was written while the clock was not prepared */
+	ret = update_config_gp(rcg);
+	if (!ret)
+		ret = wait_update_gp(rcg);
+	if (ret)
+		clk_rcg2_clear_force_enable(hw);
+
+	return ret;
+}
+
+static void clk_rcg2_unprepare_gp(struct clk_hw *hw)
+{
+	wait_update_gp(to_clk_rcg2(hw));
+	clk_rcg2_clear_force_enable(hw);
+}
+
+/* Program the duty cycle and, unless @f is NULL, the dividers of a GP clock */
+static int clk_rcg2_configure_gp(struct clk_hw *hw, const struct freq_tbl *f,
+				 struct clk_duty *duty)
+{
+	struct clk_rcg2 *rcg = to_clk_rcg2(hw);
+	bool prepared = clk_hw_is_prepared(hw);
+	u32 cfg;
+	int ret;
+
+	/*
+	 * Registers written during an update are not part of it, and setting
+	 * CMD_UPDATE again does not add them.
+	 */
+	if (prepared) {
+		ret = wait_update_gp(rcg);
+		if (ret)
+			return ret;
+	}
+
+	if (f) {
+		ret = regmap_read(rcg->clkr.regmap, RCG_CFG_OFFSET(rcg), &cfg);
+		if (ret)
+			return ret;
+
+		ret = __clk_rcg2_configure_mnd(rcg, f, &cfg);
+		if (ret)
+			return ret;
+
+		ret = regmap_write(rcg->clkr.regmap, RCG_CFG_OFFSET(rcg), cfg);
+		if (ret)
+			return ret;
+	}
+
+	ret = __clk_rcg2_set_duty_cycle(hw, duty);
+	if (ret || !prepared)
+		return ret;
+
+	ret = update_config_gp(rcg);
+	if (ret)
+		return ret;
+
+	/*
+	 * The caller holds the prepare lock, which blocks all other users of
+	 * the clock framework, so let a running clock switch over on its own.
+	 * A clock that is off would start with the previous configuration if
+	 * it was enabled before the update is done.
+	 */
+	if (clk_hw_is_enabled(hw))
+		return 0;
+
+	return wait_update_gp(rcg);
+}
+
+static int clk_rcg2_set_gp_duty_cycle(struct clk_hw *hw, struct clk_duty *duty)
+{
+	return clk_rcg2_configure_gp(hw, NULL, duty);
+}
+
+static int clk_rcg2_set_gp_rate(struct clk_hw *hw, unsigned long rate,
+			    unsigned long parent_rate)
+{
+	struct clk_rcg2 *rcg = to_clk_rcg2(hw);
+	int mnd_max = BIT(rcg->mnd_width) - 1;
+	int hid_max = BIT(rcg->hid_width) - 1;
+	struct freq_tbl f_tbl = {}, *f = &f_tbl;
+	struct clk_duty duty = { .num = 1, .den = 2 };
+	struct freq_tbl cur = {};
+	u32 not2d;
+
+	clk_rcg2_calc_mnd(parent_rate, rate, f, mnd_max, hid_max / 2);
+	convert_to_reg_val(f);
+
+	if (clk_rcg2_get_gp_config(rcg, &cur)) {
+		/*
+		 * Every update interrupts the output for a few periods, and
+		 * pwm-clk sets the rate also when only the duty cycle changes.
+		 */
+		if (cur.pre_div == f->pre_div && cur.m == f->m && cur.n == f->n)
+			return 0;
+
+		/* Keep the duty cycle */
+		regmap_read(rcg->clkr.regmap, RCG_D_OFFSET(rcg), &not2d);
+		duty.num = ~not2d & mnd_max;
+		duty.den = 2 * cur.n;
+	}
+
+	return clk_rcg2_configure_gp(hw, f, &duty);
 }
 
 const struct clk_ops clk_rcg2_ops = {
@@ -491,6 +817,23 @@ const struct clk_ops clk_rcg2_ops = {
 	.set_duty_cycle = clk_rcg2_set_duty_cycle,
 };
 EXPORT_SYMBOL_GPL(clk_rcg2_ops);
+
+/*
+ * No .is_enabled: the RCG also runs while the clock is disabled. Without it
+ * clk_hw_is_enabled() returns the enable count.
+ */
+const struct clk_ops clk_rcg2_gp_ops = {
+	.prepare = clk_rcg2_prepare_gp,
+	.unprepare = clk_rcg2_unprepare_gp,
+	.get_parent = clk_rcg2_get_parent,
+	.set_parent = clk_rcg2_set_parent,
+	.recalc_rate = clk_rcg2_recalc_gp_rate,
+	.determine_rate = clk_rcg2_determine_gp_rate,
+	.set_rate = clk_rcg2_set_gp_rate,
+	.get_duty_cycle = clk_rcg2_get_duty_cycle,
+	.set_duty_cycle = clk_rcg2_set_gp_duty_cycle,
+};
+EXPORT_SYMBOL_GPL(clk_rcg2_gp_ops);
 
 const struct clk_ops clk_rcg2_floor_ops = {
 	.is_enabled = clk_rcg2_is_enabled,
@@ -971,37 +1314,6 @@ const struct clk_ops clk_gfx3d_ops = {
 	.determine_rate = clk_gfx3d_determine_rate,
 };
 EXPORT_SYMBOL_GPL(clk_gfx3d_ops);
-
-static int clk_rcg2_set_force_enable(struct clk_hw *hw)
-{
-	struct clk_rcg2 *rcg = to_clk_rcg2(hw);
-	const char *name = clk_hw_get_name(hw);
-	int ret, count;
-
-	ret = regmap_update_bits(rcg->clkr.regmap, rcg->cmd_rcgr + CMD_REG,
-				 CMD_ROOT_EN, CMD_ROOT_EN);
-	if (ret)
-		return ret;
-
-	/* wait for RCG to turn ON */
-	for (count = 500; count > 0; count--) {
-		if (clk_rcg2_is_enabled(hw))
-			return 0;
-
-		udelay(1);
-	}
-
-	pr_err("%s: RCG did not turn on\n", name);
-	return -ETIMEDOUT;
-}
-
-static int clk_rcg2_clear_force_enable(struct clk_hw *hw)
-{
-	struct clk_rcg2 *rcg = to_clk_rcg2(hw);
-
-	return regmap_update_bits(rcg->clkr.regmap, rcg->cmd_rcgr + CMD_REG,
-					CMD_ROOT_EN, 0);
-}
 
 static int
 clk_rcg2_shared_force_enable_clear(struct clk_hw *hw, const struct freq_tbl *f)
