@@ -1232,7 +1232,7 @@ static void a6xx_recover(struct msm_gpu *gpu)
 	struct adreno_gpu *adreno_gpu = to_adreno_gpu(gpu);
 	struct a6xx_gpu *a6xx_gpu = to_a6xx_gpu(adreno_gpu);
 	struct a6xx_gmu *gmu = &a6xx_gpu->gmu;
-	int i, active_submits;
+	int i, ret, active_submits;
 
 	adreno_dump_info(gpu);
 
@@ -1291,15 +1291,36 @@ static void a6xx_recover(struct msm_gpu *gpu)
 
 	pm_runtime_use_autosuspend(&gpu->pdev->dev);
 
-	if (active_submits)
-		pm_runtime_get(&gpu->pdev->dev);
+	/* Set the GPU up again even if something else kept it powered on */
+	gpu->needs_hw_init = true;
 
-	pm_runtime_get_sync(&gpu->pdev->dev);
+	/*
+	 * The GMU can fail to start here as well, so try a few times. If it
+	 * doesn't come up, leave the hardware alone: ringing the OOB doorbell
+	 * of a GMU that isn't running can leave the GPU broken until the next
+	 * reboot. needs_hw_init stays set then, for recover_worker().
+	 */
+	for (i = 0; i < 3; i++) {
+		ret = pm_runtime_resume_and_get(&gpu->pdev->dev);
+		if (ret)
+			continue;
+
+		ret = msm_gpu_hw_init(gpu);
+		if (!ret)
+			break;
+
+		pm_runtime_put_sync_suspend(&gpu->pdev->dev);
+	}
+
+	/* The caller and the active submits expect their references back */
+	if (ret)
+		pm_runtime_get_noresume(&gpu->pdev->dev);
+	if (active_submits)
+		pm_runtime_get_noresume(&gpu->pdev->dev);
 
 	gpu->active_submits = active_submits;
 	mutex_unlock(&gpu->active_lock);
 
-	msm_gpu_hw_init(gpu);
 	a6xx_gpu->hung = false;
 }
 
