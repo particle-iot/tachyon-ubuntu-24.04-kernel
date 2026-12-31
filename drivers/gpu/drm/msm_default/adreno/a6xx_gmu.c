@@ -219,6 +219,13 @@ static int a6xx_gmu_start(struct a6xx_gmu *gmu)
 
 	gmu_write(gmu, REG_A6XX_GMU_CM3_SYSRESET, 1);
 
+	/*
+	 * Drop requests that the GMU didn't answer before it was stopped. They
+	 * stay pending until CX is powered off, and a GMU that finds one when
+	 * it boots doesn't come up properly.
+	 */
+	gmu_write(gmu, REG_A6XX_GMU_HOST2GMU_INTR_CLR, ~0);
+
 	/* Set the log wptr index
 	 * note: downstream saves the value in poweroff and restores it here
 	 */
