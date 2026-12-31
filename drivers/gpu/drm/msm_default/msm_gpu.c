@@ -457,6 +457,10 @@ static void fault_worker(struct kthread_work *work)
 
 	mutex_lock(&gpu->lock);
 
+	/* Without power, there is nothing to dump or to resume */
+	if (pm_runtime_resume_and_get(&gpu->pdev->dev))
+		goto out_unlock;
+
 	submit = find_submit(cur_ring, cur_ring->memptrs->fence + 1);
 	if (submit && submit->fault_dumped)
 		goto resume_smmu;
@@ -472,17 +476,17 @@ static void fault_worker(struct kthread_work *work)
 	}
 
 	/* Record the crash state */
-	pm_runtime_get_sync(&gpu->pdev->dev);
 	msm_gpu_crashstate_capture(gpu, submit, comm, cmd);
-	pm_runtime_put_sync(&gpu->pdev->dev);
 
 	kfree(cmd);
 	kfree(comm);
 
 resume_smmu:
-	memset(&gpu->fault_info, 0, sizeof(gpu->fault_info));
 	gpu->aspace->mmu->funcs->resume_translation(gpu->aspace->mmu);
+	pm_runtime_put_sync(&gpu->pdev->dev);
 
+out_unlock:
+	memset(&gpu->fault_info, 0, sizeof(gpu->fault_info));
 	mutex_unlock(&gpu->lock);
 }
 

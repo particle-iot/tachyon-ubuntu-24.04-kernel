@@ -1348,16 +1348,22 @@ static int a6xx_fault_handler(void *arg, unsigned long iova, int flags, void *da
 	struct msm_gpu *gpu = arg;
 	struct adreno_smmu_fault_info *info = data;
 	const char *block = "unknown";
+	u32 scratch[4] = {};
+	int i;
 
-	u32 scratch[] = {
-			gpu_read(gpu, REG_A6XX_CP_SCRATCH_REG(4)),
-			gpu_read(gpu, REG_A6XX_CP_SCRATCH_REG(5)),
-			gpu_read(gpu, REG_A6XX_CP_SCRATCH_REG(6)),
-			gpu_read(gpu, REG_A6XX_CP_SCRATCH_REG(7)),
-	};
+	/*
+	 * This can run late, after hang recovery has powered off the GPU.
+	 * Reading its registers would take down the whole system then.
+	 */
+	if (pm_runtime_get_if_in_use(&gpu->pdev->dev) > 0) {
+		for (i = 0; i < ARRAY_SIZE(scratch); i++)
+			scratch[i] = gpu_read(gpu, REG_A6XX_CP_SCRATCH_REG(4 + i));
 
-	if (info)
-		block = a6xx_fault_block(gpu, info->fsynr1 & 0xff);
+		if (info)
+			block = a6xx_fault_block(gpu, info->fsynr1 & 0xff);
+
+		pm_runtime_put(&gpu->pdev->dev);
+	}
 
 	return adreno_fault_handler(gpu, iova, flags, info, block, scratch);
 }
