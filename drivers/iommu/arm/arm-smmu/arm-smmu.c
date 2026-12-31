@@ -2220,8 +2220,15 @@ static int arm_smmu_device_probe(struct platform_device *pdev)
 		if (irq < 0)
 			return irq;
 
-		err = devm_request_irq(dev, irq, global_fault, IRQF_SHARED,
-				       "arm-smmu global fault", smmu);
+		/*
+		 * Run the handler in a thread. It may have to wait for runtime
+		 * PM, and one of these interrupts can also be asserted for a
+		 * context fault, until the context fault thread has cleared it:
+		 * in hard irq context it would keep that thread from running.
+		 */
+		err = devm_request_threaded_irq(dev, irq, NULL, global_fault,
+						IRQF_ONESHOT | IRQF_SHARED,
+						"arm-smmu global fault", smmu);
 		if (err)
 			return dev_err_probe(dev, err,
 					"failed to request global IRQ %d (%u)\n",
