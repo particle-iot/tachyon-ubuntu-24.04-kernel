@@ -522,6 +522,10 @@ resume_smmu:
 	gpu->aspace->mmu->funcs->resume_translation(gpu->aspace->mmu);
 	pm_runtime_put_sync(&gpu->pdev->dev);
 
+	/* Restart hangcheck, which the fault handler has stopped */
+	if (msm_gpu_active(gpu))
+		hangcheck_timer_reset(gpu);
+
 out_unlock:
 	memset(&gpu->fault_info, 0, sizeof(gpu->fault_info));
 	mutex_unlock(&gpu->lock);
