@@ -325,6 +325,7 @@ find_submit(struct msm_ringbuffer *ring, uint32_t fence)
 }
 
 static void retire_submits(struct msm_gpu *gpu);
+static void hangcheck_timer_reset(struct msm_gpu *gpu);
 
 static void get_comm_cmdline(struct msm_gem_submit *submit, char **comm, char **cmd)
 {
@@ -350,6 +351,28 @@ static void get_comm_cmdline(struct msm_gem_submit *submit, char **comm, char **
 	put_task_struct(task);
 }
 
+/* Complete all submits with an error, for a GPU that can't run them */
+static void fail_submits(struct msm_gpu *gpu)
+{
+	int i;
+
+	for (i = 0; i < gpu->nr_rings; i++) {
+		struct msm_ringbuffer *ring = gpu->rb[i];
+		struct msm_gem_submit *submit;
+		unsigned long flags;
+
+		spin_lock_irqsave(&ring->submit_lock, flags);
+		list_for_each_entry(submit, &ring->submits, node)
+			dma_fence_set_error(submit->hw_fence, -EIO);
+		spin_unlock_irqrestore(&ring->submit_lock, flags);
+
+		ring->memptrs->fence = ring->fctx->last_fence;
+		msm_update_fence(ring->fctx, ring->fctx->last_fence);
+	}
+
+	retire_submits(gpu);
+}
+
 static void recover_worker(struct kthread_work *work)
 {
 	struct msm_gpu *gpu = container_of(work, struct msm_gpu, recover_work);
@@ -372,6 +395,12 @@ static void recover_worker(struct kthread_work *work)
 	 */
 	if (!submit)
 		goto out_unlock;
+
+	/*
+	 * Hangcheck reads GPU registers, and it would report the same hang again
+	 * if the recovery takes long. Stop it until the GPU is back.
+	 */
+	del_timer_sync(&gpu->hangcheck_timer);
 
 	/* Increment the fault counts */
 	submit->queue->faults++;
@@ -419,28 +448,36 @@ static void recover_worker(struct kthread_work *work)
 		msm_update_fence(ring->fctx, fence);
 	}
 
-	if (msm_gpu_active(gpu)) {
-		/* retire completed submits, plus the one that hung: */
-		retire_submits(gpu);
+	gpu->funcs->recover(gpu);
 
-		gpu->funcs->recover(gpu);
+	/* retire completed submits, plus the one that hung: */
+	retire_submits(gpu);
 
-		/*
-		 * Replay all remaining submits starting with highest priority
-		 * ring
-		 */
-		for (i = 0; i < gpu->nr_rings; i++) {
-			struct msm_ringbuffer *ring = gpu->rb[i];
-			unsigned long flags;
+	/*
+	 * If the GPU didn't come back, the remaining submits can't be replayed.
+	 * Fail them, so that nobody waits for them forever.
+	 */
+	if (gpu->needs_hw_init)
+		fail_submits(gpu);
 
-			spin_lock_irqsave(&ring->submit_lock, flags);
-			list_for_each_entry(submit, &ring->submits, node)
-				gpu->funcs->submit(gpu, submit);
-			spin_unlock_irqrestore(&ring->submit_lock, flags);
-		}
+	/*
+	 * Replay all remaining submits starting with highest priority
+	 * ring
+	 */
+	for (i = 0; i < gpu->nr_rings; i++) {
+		struct msm_ringbuffer *ring = gpu->rb[i];
+		unsigned long flags;
+
+		spin_lock_irqsave(&ring->submit_lock, flags);
+		list_for_each_entry(submit, &ring->submits, node)
+			gpu->funcs->submit(gpu, submit);
+		spin_unlock_irqrestore(&ring->submit_lock, flags);
 	}
 
 	pm_runtime_put(&gpu->pdev->dev);
+
+	if (msm_gpu_active(gpu))
+		hangcheck_timer_reset(gpu);
 
 out_unlock:
 	mutex_unlock(&gpu->lock);
@@ -457,6 +494,10 @@ static void fault_worker(struct kthread_work *work)
 
 	mutex_lock(&gpu->lock);
 
+	/* Without power, there is nothing to dump or to resume */
+	if (pm_runtime_resume_and_get(&gpu->pdev->dev))
+		goto out_unlock;
+
 	submit = find_submit(cur_ring, cur_ring->memptrs->fence + 1);
 	if (submit && submit->fault_dumped)
 		goto resume_smmu;
@@ -472,17 +513,21 @@ static void fault_worker(struct kthread_work *work)
 	}
 
 	/* Record the crash state */
-	pm_runtime_get_sync(&gpu->pdev->dev);
 	msm_gpu_crashstate_capture(gpu, submit, comm, cmd);
-	pm_runtime_put_sync(&gpu->pdev->dev);
 
 	kfree(cmd);
 	kfree(comm);
 
 resume_smmu:
-	memset(&gpu->fault_info, 0, sizeof(gpu->fault_info));
 	gpu->aspace->mmu->funcs->resume_translation(gpu->aspace->mmu);
+	pm_runtime_put_sync(&gpu->pdev->dev);
 
+	/* Restart hangcheck, which the fault handler has stopped */
+	if (msm_gpu_active(gpu))
+		hangcheck_timer_reset(gpu);
+
+out_unlock:
+	memset(&gpu->fault_info, 0, sizeof(gpu->fault_info));
 	mutex_unlock(&gpu->lock);
 }
 
