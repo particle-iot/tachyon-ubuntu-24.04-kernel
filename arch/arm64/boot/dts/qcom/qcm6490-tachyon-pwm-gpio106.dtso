@@ -1,0 +1,35 @@
+// SPDX-License-Identifier: BSD-3-Clause
+/*
+ * Particle Tachyon PWM overlay
+ *
+ * Hardware PWM on 40-pin header pin 33 (GPIO106). The pin is muxed to the
+ * GCC general purpose clock GP2, whose M/N:D divider sets the period and
+ * duty cycle. The divider is clocked from the 19.2 MHz XO.
+ */
+
+/dts-v1/;
+/plugin/;
+
+#include <dt-bindings/clock/qcom,gcc-sc7280.h>
+#include <dt-bindings/clock/qcom,rpmh.h>
+
+&{/} {
+    pwm-106 {
+        compatible = "clk-pwm";
+        #pwm-cells = <2>;
+        clocks = <&gcc GCC_GP2_CLK>;
+        assigned-clocks = <&gcc GCC_GP2_CLK_SRC>;
+        assigned-clock-parents = <&rpmhcc RPMH_CXO_CLK>;
+        pinctrl-names = "default";
+        pinctrl-0 = <&pwm_gpio106_default>;
+    };
+};
+
+&tlmm {
+    pwm_gpio106_default: pwm-gpio106-default-state {
+        pins = "gpio106";
+        function = "gcc_gp2";
+        drive-strength = <6>;
+        bias-disable;
+    };
+};
